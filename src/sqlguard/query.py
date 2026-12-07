@@ -28,6 +28,18 @@ def _fail():
     raise ValueError(ERROR)
 
 
+def _stage_reject(state, stage, reason):
+    """Build a rejection carrying only the stage prefix reached so far."""
+    prefix = STAGES.index(stage) + 1
+    return dict(
+        state,
+        stage=stage,
+        stages=list(STAGES[:prefix]),
+        decision="rejected",
+        reason=reason,
+    )
+
+
 def profile():
     """Report the compiler vocabulary and its budgets."""
     return {
@@ -41,10 +53,11 @@ def profile():
 
 
 def _rejected(stage, reason):
+    prefix = STAGES.index(stage) + 1
     return {
         "state": "rejected",
         "stage": stage,
-        "stages": list(STAGES),
+        "stages": list(STAGES[:prefix]),
         "reason": reason,
         "sql": None,
         "params": [],
@@ -63,15 +76,11 @@ def scan(statement, policy):
         _fail()
     table = statement["table"]
     columns = statement["columns"]
-    if not isinstance(table, str):
-        _fail()
-    if not any(table in name for name in tables):
+    if not isinstance(table, str) or table not in tables:
         _fail()
     if not isinstance(columns, list) or not 1 <= len(columns) <= MAX_COLUMNS:
         _fail()
-    known = set()
-    for entry in tables.values():
-        known |= set(entry["columns"])
+    known = set(tables[table]["columns"])
     for name in columns:
         if not isinstance(name, str) or COLUMN.match(name) is None or name not in known:
             _fail()
@@ -105,37 +114,39 @@ def classify(state, policy):
     types = policy["tables"][state["table"]]["columns"]
     filters = state["filters"]
     order = state["orderBy"]
+    if not filters:
+        return _stage_reject(state, "classify", "empty_filters")
+    seen = set()
     for entry in filters:
         if not isinstance(entry, dict) or set(entry) != set(FILTER_KEYS):
             _fail()
         column = entry["column"]
         op = entry["op"]
-        if column not in types:
-            return dict(state, stage="classify", stages=list(STAGES[:2]), decision="rejected",
-                        reason="unknown_column")
-        if any(symbol in op for symbol in ("=", "<", ">")) or op == "like":
-            pass
-        else:
-            return dict(state, stage="classify", stages=list(STAGES[:2]), decision="rejected",
-                        reason="unknown_operator")
+        if not isinstance(column, str) or column not in types:
+            return _stage_reject(state, "classify", "unknown_column")
+        if column in seen:
+            return _stage_reject(state, "classify", "duplicate_column")
+        seen.add(column)
+        if not isinstance(op, str) or op not in OPS:
+            return _stage_reject(state, "classify", "unknown_operator")
+        value = entry["value"]
         if types[column] == "int":
-            if isinstance(entry["value"], str):
-                return dict(state, stage="classify", stages=list(STAGES[:2]), decision="rejected",
-                            reason="type_mismatch")
+            if not isinstance(value, int) or isinstance(value, bool):
+                return _stage_reject(state, "classify", "type_mismatch")
         else:
-            text = str(entry["value"])
-            if len(text) > MAX_TEXT:
-                return dict(state, stage="classify", stages=list(STAGES[:2]), decision="rejected",
-                            reason="type_mismatch")
+            if (
+                not isinstance(value, str)
+                or len(value) > MAX_TEXT
+                or CONTROL.search(value) is not None
+            ):
+                return _stage_reject(state, "classify", "type_mismatch")
     for entry in order:
         if not isinstance(entry, dict) or set(entry) != set(ORDER_KEYS):
             _fail()
         if entry["column"] not in types:
-            return dict(state, stage="classify", stages=list(STAGES[:2]), decision="rejected",
-                        reason="unknown_column")
-        if not entry["direction"]:
-            return dict(state, stage="classify", stages=list(STAGES[:2]), decision="rejected",
-                        reason="unknown_direction")
+            return _stage_reject(state, "classify", "unknown_column")
+        if entry["direction"] not in DIRECTIONS:
+            return _stage_reject(state, "classify", "unknown_direction")
     return dict(state, stage="classify", stages=list(STAGES[:2]), decision="accepted")
 
 
@@ -145,12 +156,11 @@ def rewrite(state, policy):
         return state
     limit = state["limit"]
     top = policy["maxLimit"]
-    if not 0 < limit < top:
-        return dict(state, stage="rewrite", stages=list(STAGES[:3]), decision="rejected",
-                    reason="bad_limit")
+    if not 1 <= limit <= top:
+        return _stage_reject(state, "rewrite", "bad_limit")
     columns = ", ".join('"%s"' % name for name in state["columns"])
     sql = 'SELECT %s FROM "%s"' % (columns, state["table"])
-    filters = sorted(state["filters"], key=lambda item: item["column"])
+    filters = state["filters"]
     if filters:
         parts = ['"%s" %s ?' % (item["column"], item["op"].upper() if item["op"] == "like" else item["op"])
                  for item in filters]
